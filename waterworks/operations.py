@@ -1,10 +1,21 @@
 """Coordinate work orders, field acceptance, and event settlement."""
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import wraps
 from threading import RLock
 
+from .network import quantity
 from .temporary import TemporarySupply
+
+CLEAR_WATER = 'clear'
+PLAN_FEASIBLE = 'feasible'
+PLAN_NO_ROUTE = 'no open drainage route'
+PLAN_INSUFFICIENT = 'allowance insufficient'
+
+
+class MeteredFlushRejected(ValueError):
+    """A metered flushing operation failed validation before anything was recorded."""
 
 
 class Conflict(ValueError):
@@ -50,6 +61,92 @@ class Acceptance:
     laboratory: tuple[str, bool] | None = None
     restored: bool = False
     reasons: tuple[str, ...] = ()
+    flush_ref: str | None = None
+    lab_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class FlushRoute:
+    """An approved flushing route: a simple directed path ending at a drain."""
+    id: str
+    source: str
+    segments: tuple[str, ...]
+    drain: str
+    max_injection: int
+
+
+@dataclass(frozen=True)
+class MeteredOperation:
+    """One recorded metered flushing injection on an approved route."""
+    evidence: str
+    route: str
+    source: str
+    drain: str
+    amount: int
+    sequence: int
+
+
+@dataclass(frozen=True)
+class SegmentWater:
+    segment: str
+    volume: int
+    residual_by_origin: tuple[tuple[str, int], ...]
+    clean: int
+
+    @property
+    def residual(self):
+        return sum(amount for _, amount in self.residual_by_origin)
+
+    @property
+    def clear_of_target_water(self):
+        return self.residual == 0
+
+
+@dataclass(frozen=True)
+class MeteredStatus:
+    order: str
+    segments: tuple[str, ...]
+    targets: frozenset[str]
+    water: tuple[SegmentWater, ...]
+    discharged_by_origin: tuple[tuple[str, int], ...]
+    total_discharged: int
+    total_injected: int
+    water_budget: int
+    water_remaining: int
+    operation_limit: int
+    operations_used: int
+    operations_remaining: int
+    routes: tuple[FlushRoute, ...]
+
+
+@dataclass(frozen=True)
+class FlushPlan:
+    """A recommended sequence of metered injections, or why none is available."""
+    status: str
+    route: FlushRoute | None
+    steps: tuple[int, ...]
+    injection_required: int
+    operations_required: int
+    reason: str = ''
+
+
+class _MeteredCampaign:
+    """Mutable bookkeeping for one work order's optional metered flushing job."""
+
+    def __init__(self, volumes, targets, routes, water_budget, operation_limit):
+        self.volumes = dict(volumes)
+        self.targets = frozenset(targets)
+        self.routes = tuple(routes)
+        self.water_budget = water_budget
+        self.operation_limit = operation_limit
+        # Each full segment starts with its own original water; target originals
+        # must be pushed out, every other original is treated as clean water.
+        self.water = {segment: [segment if segment in self.targets else CLEAR_WATER] * size
+                      for segment, size in self.volumes.items()}
+        self.discharged = Counter()
+        self.injected = 0
+        self.operations = 0
+        self.history = []
 
 
 @dataclass(frozen=True)
@@ -93,6 +190,7 @@ class Operations:
         self._orders = {}
         self._acceptances = {}
         self._reviews = []
+        self._campaigns = {}
         self._temporary = TemporarySupply(stocks, network.customers)
         self._lock = RLock()
 
@@ -207,18 +305,163 @@ class Operations:
     @synchronized
     def flush(self, order, segment, actor):
         record = self._segment(order, segment, actor)
+        campaign = self._campaigns.get(order)
+        if campaign is not None and segment in campaign.targets:
+            raise ValueError("target segment requires metered flushing evidence")
         if not self._connected(self.network.pipes[segment], *self._connectivity()):
             raise ValueError("flushing requires a connected water source")
-        return self._evidence(record, 'flushing', actor, flushed=actor, laboratory=None)
+        return self._evidence(record, 'flushing', actor,
+                              flushed=actor, laboratory=None, lab_ref=None)
 
     @synchronized
-    def report_lab(self, order, segment, actor, passed):
+    def report_lab(self, order, segment, actor, passed, evidence=None):
         record = self._segment(order, segment, actor)
         if type(passed) is not bool:
             raise ValueError("laboratory result must be pass or fail")
+        campaign = self._campaigns.get(order)
+        if campaign is not None and segment in campaign.targets:
+            if evidence is None:
+                raise ValueError("laboratory sample requires metered flushing evidence")
+            operation = self._operation_evidence(order, evidence)
+            current = self.acceptance(order, segment)
+            if current.flush_ref != evidence:
+                raise ValueError("flushing evidence is no longer current")
+            if not self._segment_water(campaign, segment).clear_of_target_water:
+                raise ValueError("segment still holds target original water")
+            updates = {'laboratory': (actor, passed), 'lab_ref': evidence}
+            return self._evidence(record, 'laboratory result', actor, **updates)
         if record.flushed is None:
             raise ValueError("laboratory sample requires current flushing evidence")
         return self._evidence(record, 'laboratory result', actor, laboratory=(actor, passed))
+
+    @synchronized
+    def start_metered_flushing(self, order, segments, volumes, targets, routes,
+                               water_budget, operation_limit):
+        """Open the optional metered flushing job for an active work order."""
+        record = self._require(order, 'active')
+        if order in self._campaigns:
+            raise ValueError("metered flushing is already registered for this order")
+        segments = tuple(segments)
+        if not segments or len(segments) != len(set(segments)):
+            raise ValueError("participating segments must be a non-empty list without repeats")
+        if frozenset(segments) - record.segments:
+            raise ValueError("participating segment is outside this order")
+        volumes = dict(volumes)
+        if frozenset(volumes) != frozenset(segments):
+            raise ValueError("every participating segment needs a positive integer volume")
+        for amount in volumes.values():
+            quantity(amount, 1)
+        targets = frozenset(targets)
+        if not targets or not targets <= frozenset(segments):
+            raise ValueError("target segments must be a non-empty subset of participants")
+        routes = tuple(routes)
+        if not routes:
+            raise ValueError("at least one approved flushing route is required")
+        route_ids = set()
+        for route in routes:
+            if not route.id or route.id in route_ids:
+                raise ValueError("missing or duplicate route identifier")
+            route_ids.add(route.id)
+            self._validate_route(record, route, frozenset(segments))
+            quantity(route.max_injection, 1)
+        quantity(water_budget, 1)
+        quantity(operation_limit, 1)
+        self._campaigns[order] = _MeteredCampaign(
+            volumes, targets, routes, water_budget, operation_limit)
+        self._review('metered flushing registered', record.crew or 'field crew')
+        return self.metered_status(order)
+
+    @synchronized
+    def flush_plan(self, order):
+        """Plan-only query: how to drain all target originals within the allowance."""
+        campaign = self._campaigns[order]
+        remaining_water = campaign.water_budget - campaign.injected
+        remaining_ops = campaign.operation_limit - campaign.operations
+        if self._residual_total(campaign) == 0:
+            return FlushPlan(PLAN_FEASIBLE, None, (), 0, 0)
+        candidates = [route for route in campaign.routes if self._route_open(route, campaign)]
+        if not candidates:
+            return FlushPlan(PLAN_NO_ROUTE, None, (), 0, 0,
+                             'no currently open approved drainage route')
+        choices = []
+        for route in candidates:
+            required = self._route_requirement(route, campaign)
+            if required is None:
+                continue
+            operations = (required + route.max_injection - 1) // route.max_injection
+            choices.append((required, operations, route))
+        if not choices:
+            route = candidates[0]
+            return FlushPlan(PLAN_INSUFFICIENT, route, (), 0, 0,
+                             'residual water has no outlet on any open route')
+        required, operations, route = min(choices, key=lambda choice: (choice[0], choice[1]))
+        if required > remaining_water or operations > remaining_ops:
+            return FlushPlan(PLAN_INSUFFICIENT, route, (), required, operations,
+                             'open routes exist but the remaining allowance cannot drain the targets')
+        steps = self._split_steps(required, route.max_injection)
+        return FlushPlan(PLAN_FEASIBLE, route, tuple(steps), required, operations)
+
+    @synchronized
+    def metered_flush(self, order, route_id, amount, actor):
+        """Record one metered injection on an approved route; may be a short flush."""
+        record = self._require(order, 'active')
+        self._actor(actor)
+        campaign = self._campaigns.get(order)
+        if campaign is None:
+            raise MeteredFlushRejected("metered flushing is not registered for this order")
+        route = next((candidate for candidate in campaign.routes
+                      if candidate.id == route_id), None)
+        if route is None:
+            raise MeteredFlushRejected("unknown or unapproved flushing route")
+        quantity(amount, 1)
+        if amount > route.max_injection:
+            raise MeteredFlushRejected("injection exceeds the route's single-operation limit")
+        if amount > campaign.water_budget - campaign.injected:
+            raise MeteredFlushRejected("injection exceeds the remaining water allowance")
+        if campaign.operations >= campaign.operation_limit:
+            raise MeteredFlushRejected("operation count allowance is exhausted")
+        # Re-check the whole continuous path against the current valve/zone state.
+        if not self._route_open(route, campaign):
+            raise MeteredFlushRejected("route is not open under the current network state")
+        touched, discharge = self._simulate_injection(campaign, route, amount)
+        campaign.injected += amount
+        campaign.operations += 1
+        evidence = f'{order}-MF{campaign.operations}'
+        campaign.history.append(MeteredOperation(
+            evidence, route.id, route.source, route.drain, amount, campaign.operations))
+        for segment in route.segments:
+            previous = self.acceptance(order, segment)
+            updates = {'flushed': actor, 'flush_ref': evidence}
+            if segment in touched and previous.laboratory is not None:
+                # Target water actually entered this segment: the old acceptance
+                # is withdrawn even if this same operation flushes it out again.
+                updates['laboratory'] = None
+                updates['lab_ref'] = None
+                updates['revision'] = previous.revision + 1
+                self._acceptances[order, segment] = replace(previous, **updates)
+                self._review(f'target water entered {segment}; laboratory withdrawn', actor)
+            else:
+                self._acceptances[order, segment] = replace(previous, **updates)
+        self._review(f'metered flushing {evidence} via {route.id}: {amount}', actor)
+        return campaign.history[-1]
+
+    @synchronized
+    def metered_status(self, order):
+        self.order(order)
+        campaign = self._campaigns[order]
+        water = tuple(self._segment_water(campaign, segment) for segment in campaign.volumes)
+        discharged = tuple(sorted(campaign.discharged.items()))
+        return MeteredStatus(
+            order, tuple(campaign.volumes), campaign.targets, water, discharged,
+            sum(campaign.discharged.values()), campaign.injected, campaign.water_budget,
+            campaign.water_budget - campaign.injected, campaign.operation_limit,
+            campaign.operations, campaign.operation_limit - campaign.operations,
+            campaign.routes)
+
+    @synchronized
+    def metered_evidence(self, order, evidence):
+        campaign = self._campaigns[order]
+        return self._operation_evidence(order, evidence)
 
     @synchronized
     def invalidate(self, order, segment, actor, reason):
@@ -383,7 +626,119 @@ class Operations:
 
     @staticmethod
     def _reset(record):
-        return replace(record, revision=record.revision + 1, verified=None, flushed=None, laboratory=None)
+        return replace(record, revision=record.revision + 1, verified=None, flushed=None,
+                       laboratory=None, flush_ref=None, lab_ref=None)
+
+    def _operation_evidence(self, order, evidence):
+        campaign = self._campaigns[order]
+        for operation in campaign.history:
+            if operation.evidence == evidence:
+                return operation
+        raise ValueError("unknown metered flushing evidence")
+
+    def _validate_route(self, record, route, participants):
+        if not route.source or route.source not in self.network.sources:
+            raise ValueError("route source must be a registered water source")
+        if not route.segments:
+            raise ValueError("route must list at least one segment")
+        if len(route.segments) != len(set(route.segments)):
+            raise ValueError("route must not pass through a segment twice")
+        if frozenset(route.segments) - participants:
+            raise ValueError("route segment is not registered for metered flushing")
+        expected_node = self.network.sources[route.source].node
+        visited = {expected_node}
+        for segment in route.segments:
+            pipe = self.network.pipes[segment]
+            if pipe.inlet != expected_node:
+                raise ValueError("route segments are not connected in flow order")
+            if pipe.outlet in visited:
+                raise ValueError("route must not revisit a node")
+            visited.add(pipe.outlet)
+            expected_node = pipe.outlet
+        if expected_node != route.drain:
+            raise ValueError("route drain must be the last segment outlet")
+
+    def _route_open(self, route, campaign):
+        """Adjudicate the whole source-to-drain path against current open pipes."""
+        open_pipes = {pipe.id: pipe for pipe in self.network.open_pipes(self._state)}
+        if route.segments[0] not in open_pipes:
+            return False
+        previous_outlet = self.network.sources[route.source].node
+        for segment in route.segments:
+            pipe = open_pipes.get(segment)
+            if pipe is None or pipe.inlet != previous_outlet:
+                return False
+            previous_outlet = pipe.outlet
+        return previous_outlet == route.drain
+
+    @staticmethod
+    def _simulate_injection(campaign, route, amount):
+        """Push amount units through the route; return touched segments and outlets.
+
+        Each segment queue is ordered inlet -> outlet. Clean water enters the
+        head segment inlet; every segment expels the unit nearest its outlet
+        and immediately refills its volume; only the tail's outlet leaves.
+        """
+        water = campaign.water
+        before = {segment: sum(1 for unit in water[segment] if unit in campaign.targets)
+                  for segment in route.segments}
+        discharge = Counter()
+        for _ in range(amount):
+            tail = route.segments[-1]
+            discharge[water[tail].pop()] += 1
+            for index in range(len(route.segments) - 1, 0, -1):
+                current = route.segments[index]
+                upstream = route.segments[index - 1]
+                water[current].insert(0, water[upstream].pop())
+            water[route.segments[0]].insert(0, CLEAR_WATER)
+        for origin, count in discharge.items():
+            campaign.discharged[origin] += count
+        touched = frozenset(
+            segment for segment in route.segments
+            if sum(1 for unit in water[segment] if unit in campaign.targets) > before[segment])
+        return touched, discharge
+
+    @staticmethod
+    def _residual_total(campaign):
+        return sum(1 for queue in campaign.water.values()
+                   for unit in queue if unit in campaign.targets)
+
+    def _route_requirement(self, route, campaign):
+        """Injection needed to clear all target water; None if targets sit off-route."""
+        total_capacity = sum(campaign.volumes[segment] for segment in route.segments)
+        required = 0
+        for segment, queue in campaign.water.items():
+            for position, unit in enumerate(queue):
+                if unit not in campaign.targets:
+                    continue
+                if segment not in route.segments:
+                    return None
+                # Queue index 0 is the inlet; units downstream of this one plus
+                # itself must be injected before it leaves the tail outlet.
+                route_index = route.segments.index(segment)
+                upstream_capacity = sum(
+                    campaign.volumes[s] for s in route.segments[:route_index])
+                distance = total_capacity - upstream_capacity - position
+                required = max(required, distance)
+        return required
+
+    @staticmethod
+    def _split_steps(required, limit):
+        steps = []
+        remaining = required
+        while remaining > limit:
+            steps.append(limit)
+            remaining -= limit
+        if remaining:
+            steps.append(remaining)
+        return steps
+
+    def _segment_water(self, campaign, segment):
+        origins = Counter(unit for unit in campaign.water[segment]
+                          if unit in campaign.targets)
+        clean = sum(1 for unit in campaign.water[segment] if unit not in campaign.targets)
+        return SegmentWater(segment, campaign.volumes[segment],
+                            tuple(sorted(origins.items())), clean)
 
     def _invalidate(self, record, actor, reason):
         self._acceptances[record.order, record.segment] = self._reset(record)
@@ -423,6 +778,16 @@ class Operations:
                 reasons.append('no connected source at segment inlet')
             if record.verified is None:
                 reasons.append('valve verification missing')
+            campaign = self._campaigns.get(record.order)
+            if campaign is not None and record.segment in campaign.targets:
+                if record.flush_ref is None:
+                    reasons.append('metered flushing evidence missing')
+                current_water = self._segment_water(campaign, record.segment)
+                if not current_water.clear_of_target_water:
+                    reasons.append('target original water remains in segment')
+                if record.laboratory is not None and (
+                        record.lab_ref is None or record.lab_ref != record.flush_ref):
+                    reasons.append('laboratory evidence superseded by later flushing')
             if record.flushed is None:
                 reasons.append('flushing evidence missing')
             if record.laboratory is None:
