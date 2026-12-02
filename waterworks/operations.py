@@ -7,6 +7,21 @@ from threading import RLock
 from .temporary import TemporarySupply
 
 
+WITHDRAWAL = 'withdrawal'
+RECOVERY = 'recovery'
+
+RETAINED = 'retained'
+UNVERIFIABLE = 'unverifiable'
+NO_FLIP = 'no-flip'
+NEVER_FLIPPED = 'never-flipped'
+
+CONFIRMED = 'confirmed'
+REJECTED = 'rejected'
+
+PAIR_PREFERENCE = 'pair'
+WITHDRAWAL_PREFERENCE = 'withdrawal'
+
+
 class Conflict(ValueError):
     def __init__(self, orders):
         self.orders = tuple(sorted(orders))
@@ -60,6 +75,82 @@ class Review:
 
 
 @dataclass(frozen=True)
+class RetentionPolicy:
+    """Optional cap on complete flip credentials kept per work order.
+
+    ``preference`` selects which complete credentials survive eviction:
+    ``pair`` keeps the latest withdrawal together with its matching recovery;
+    ``withdrawal`` keeps withdrawal notifications before recovery notifications.
+    A segment's most recent withdrawal is never evicted.
+    """
+    limit: int
+    preference: str = PAIR_PREFERENCE
+
+    def __post_init__(self):
+        if type(self.limit) is not int or self.limit < 1:
+            raise ValueError("retention limit must be a positive integer")
+        if self.preference not in (PAIR_PREFERENCE, WITHDRAWAL_PREFERENCE):
+            raise ValueError("retention preference must be 'pair' or 'withdrawal'")
+
+
+@dataclass(frozen=True)
+class FlipCredential:
+    """Complete evidence of one acceptance flip captured on a successful action."""
+    order: str
+    segment: str
+    sequence: int
+    action: str
+    actor: str
+    kind: str
+    restored: bool
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RetentionSummary:
+    """Fixed-size per-segment view, independent of the number of observations."""
+    order: str
+    segment: str
+    withdrawals: int
+    recoveries: int
+    evicted_credentials: int
+    retained_credentials: int
+    retained_kinds: tuple[str, ...]
+    covered_from_sequence: int | None
+    covered_through_sequence: int | None
+    current_restored: bool
+    current_reasons: tuple[str, ...]
+
+    @property
+    def gap(self):
+        return self.evicted_credentials > 0
+
+    @property
+    def never_flipped(self):
+        return self.withdrawals == 0 and self.recoveries == 0
+
+
+@dataclass(frozen=True)
+class FlipLookup:
+    order: str
+    segment: str
+    sequence: int | None
+    status: str
+    kind: str | None = None
+    credential: FlipCredential | None = None
+
+
+@dataclass(frozen=True)
+class CycleCheck:
+    order: str
+    segment: str
+    withdrawal_sequence: int
+    recovery_sequence: int
+    status: str
+    credential: FlipCredential | None = None
+
+
+@dataclass(frozen=True)
 class Reconciliation:
     order: str
     customer: str
@@ -87,7 +178,9 @@ class Settlement:
 
 
 class Operations:
-    def __init__(self, network, state, stocks=()):
+    def __init__(self, network, state, stocks=(), retention=None):
+        if retention is not None and not isinstance(retention, RetentionPolicy):
+            raise ValueError("retention must be a RetentionPolicy")
         self.network = network
         self._state = network.state(state.valve_positions, state.cut_zones)
         self._orders = {}
@@ -95,11 +188,28 @@ class Operations:
         self._reviews = []
         self._temporary = TemporarySupply(stocks, network.customers)
         self._lock = RLock()
+        self.retention = retention
+        self._sequence = 0
+        # order -> segment -> [last restored verdict, accepted at least once];
+        # a missing key means no verdict has been produced yet. First-time
+        # acceptance is not a flip, so it never costs a credential.
+        self._last_verdict = {}
+        self._ledger = _RetentionLedger(retention) if retention is not None else None
 
     @property
     @synchronized
     def state(self):
         return self._state
+
+    @property
+    @synchronized
+    def action_sequence(self):
+        """Sequence number of the last successful settlement, shared by all orders."""
+        return self._sequence
+
+    @property
+    def retention_limited(self):
+        return self._ledger is not None
 
     @synchronized
     def supply(self):
@@ -116,7 +226,91 @@ class Operations:
     @synchronized
     def reviews(self, order):
         self.order(order)
+        if self._ledger is not None:
+            # Limited instances do not retain per-observation review rows;
+            # flip history is available through the flip queries below.
+            return ()
         return tuple(r for r in self._reviews if r.acceptance.order == order)
+
+    @synchronized
+    def flip_credentials(self, order, segment=None):
+        """Complete retained flip credentials, ordered by action sequence."""
+        self._require_retention(order)
+        return self._ledger.credentials(order, segment)
+
+    @synchronized
+    def retention_summary(self, order, segment):
+        """Fixed-size flip statistics and coverage for one segment."""
+        self._require_retention(order)
+        self.acceptance(order, segment)
+        return self._ledger.summary(order, segment)
+
+    @synchronized
+    def lookup_flip(self, order, segment, sequence, kind=None):
+        """Check one withdrawal/recovery at a given action sequence.
+
+        Returns RETAINED with the full credential, UNVERIFIABLE when history
+        beyond the retained coverage is queried, and NEVER_FLIPPED / NO_FLIP
+        when the segment or the requested kind never produced a flip.
+        """
+        self._require_retention(order)
+        current = self.acceptance(order, segment)
+        summary = self._ledger.summary(order, segment)
+        if summary.never_flipped:
+            return FlipLookup(order, segment, sequence, NEVER_FLIPPED, kind)
+        for credential in self._ledger.credentials(order, segment):
+            if credential.sequence == sequence and (kind is None or credential.kind == kind):
+                return FlipLookup(order, segment, sequence, RETAINED, credential.kind, credential)
+        # NO_FLIP only when the segment has never produced this kind of flip;
+        # a sequence whose credential was evicted (or carried another kind)
+        # cannot be proven and stays unverifiable.
+        if kind is not None and (kind == WITHDRAWAL and summary.withdrawals == 0
+                                 or kind == RECOVERY and summary.recoveries == 0):
+            return FlipLookup(order, segment, sequence, NO_FLIP, kind)
+        return FlipLookup(order, segment, sequence, UNVERIFIABLE, kind)
+
+    @synchronized
+    def same_cycle(self, order, segment, withdrawal_sequence, recovery_sequence):
+        """Whether one withdrawal and one recovery belong to the same withdrawal
+        to recovery process. Evicted history yields UNVERIFIABLE rather than a guess."""
+        self._require_retention(order)
+        summary = self._ledger.summary(order, segment)
+        if summary.never_flipped:
+            return CycleCheck(order, segment, withdrawal_sequence, recovery_sequence, NEVER_FLIPPED)
+        retained = {c.sequence: c for c in self._ledger.credentials(order, segment)}
+        withdrawal = retained.get(withdrawal_sequence)
+        recovery = retained.get(recovery_sequence)
+        if withdrawal is None or recovery is None:
+            return CycleCheck(order, segment, withdrawal_sequence, recovery_sequence, UNVERIFIABLE)
+        if withdrawal.kind != WITHDRAWAL or recovery.kind != RECOVERY:
+            return CycleCheck(order, segment, withdrawal_sequence, recovery_sequence, NO_FLIP)
+        # Ordinals are reconstructed per segment from lifetime counters and
+        # the retained ordering, so an evicted event between the two cannot be
+        # mistaken for adjacency.
+        segment_events = [c for c in retained.values() if c.segment == segment]
+        evicted_withdrawals = summary.withdrawals - sum(
+            1 for c in segment_events if c.kind == WITHDRAWAL)
+        evicted_recoveries = summary.recoveries - sum(
+            1 for c in segment_events if c.kind == RECOVERY)
+        w_ordinal = r_ordinal = None
+        for credential in sorted(segment_events, key=lambda c: c.sequence):
+            if credential.kind == WITHDRAWAL:
+                evicted_withdrawals += 1
+                if credential.sequence == withdrawal_sequence:
+                    w_ordinal = evicted_withdrawals
+            else:
+                evicted_recoveries += 1
+                if credential.sequence == recovery_sequence:
+                    r_ordinal = evicted_recoveries
+        status = CONFIRMED if w_ordinal == r_ordinal else REJECTED
+        return CycleCheck(order, segment, withdrawal_sequence, recovery_sequence, status,
+                          recovery if status == CONFIRMED else None)
+
+    def _require_retention(self, order):
+        self.order(order)
+        if self._ledger is None:
+            raise ValueError("this instance keeps full review rows; use reviews()")
+
 
     @synchronized
     def submit(self, order, *, valves=(), zones=(), segments=()):
@@ -405,6 +599,13 @@ class Operations:
         return pipe.id in open_segments and pipe.inlet in reached
 
     def _review(self, action, actor):
+        """Settle every active order's acceptance after one successful action.
+
+        Runs only after all business validation has passed, so rejected actions
+        neither advance the action sequence nor leave successful traces.
+        """
+        self._sequence += 1
+        sequence = self._sequence
         connectivity = self._connectivity()
         positions = dict(self._state.valve_positions)
         for key, record in self._acceptances.items():
@@ -431,4 +632,130 @@ class Operations:
                 reasons.append('laboratory result failed')
             updated = replace(record, restored=not reasons, reasons=tuple(reasons) or ('accepted',))
             self._acceptances[key] = updated
-            self._reviews.append(Review(action, actor, updated))
+            if self._ledger is None:
+                self._reviews.append(Review(action, actor, updated))
+            self._capture_flip(updated, action, actor, sequence)
+
+    def _capture_flip(self, acceptance, action, actor, sequence):
+        if self._ledger is None:
+            return
+        order, segment = acceptance.order, acceptance.segment
+        seen = self._last_verdict.setdefault(order, {})
+        state = seen.get(segment)
+        if state is None:
+            state = [acceptance.restored, acceptance.restored]
+            seen[segment] = state
+        previous, accepted_once = state
+        state[0] = acceptance.restored
+        state[1] = accepted_once or acceptance.restored
+        if not accepted_once or previous is acceptance.restored:
+            # Initial acceptance and unchanged repeated observations leave no
+            # flip credential; the live verdict stays in the acceptance record.
+            self._ledger.touch(order, segment, acceptance)
+            return
+        kind = WITHDRAWAL if previous and not acceptance.restored else RECOVERY
+        credential = FlipCredential(order, segment, sequence, action, actor, kind,
+                                    acceptance.restored, acceptance.reasons)
+        self._ledger.add(order, segment, acceptance, credential)
+
+
+@dataclass
+class _SegmentSummary:
+    withdrawals: int = 0
+    recoveries: int = 0
+    evicted: int = 0
+    current_restored: bool = False
+    current_reasons: tuple[str, ...] = ()
+
+
+class _RetentionLedger:
+    """Per-order bounded storage of complete flip credentials.
+
+    The only retained structures are bounded credential lists (capped by the
+    order's limit) plus one fixed-size summary per flipped segment. Evicted
+    credentials exist nowhere else: no replayable action log is kept.
+    """
+
+    def __init__(self, policy):
+        self.policy = policy
+        self._credentials = {}
+        self._summaries = {}
+
+    def _box(self, order):
+        return self._credentials.setdefault(order, [])
+
+    def _summary(self, order, segment):
+        return self._summaries.setdefault((order, segment), _SegmentSummary())
+
+    def touch(self, order, segment, acceptance):
+        summary = self._summary(order, segment)
+        summary.current_restored = acceptance.restored
+        summary.current_reasons = acceptance.reasons
+
+    def add(self, order, segment, acceptance, credential):
+        box = self._box(order)
+        summary = self._summary(order, segment)
+        box.append(credential)
+        if credential.kind == WITHDRAWAL:
+            summary.withdrawals += 1
+        else:
+            summary.recoveries += 1
+        summary.current_restored = acceptance.restored
+        summary.current_reasons = acceptance.reasons
+        self._enforce(order)
+
+    def _enforce(self, order):
+        box = self._box(order)
+        while len(box) > self.policy.limit:
+            victim = self._victim(box)
+            box.remove(victim)
+            self._summaries[(victim.order, victim.segment)].evicted += 1
+
+    def _victim(self, box):
+        latest_withdrawal = {}
+        for credential in box:
+            if credential.kind == WITHDRAWAL:
+                latest_withdrawal[credential.segment] = max(
+                    latest_withdrawal.get(credential.segment, -1), credential.sequence)
+
+        def protected(credential):
+            # Every segment keeps its most recent withdrawal as far as the
+            # order-wide limit permits.
+            return (credential.kind == WITHDRAWAL
+                    and credential.sequence == latest_withdrawal.get(credential.segment))
+
+        candidates = [c for c in box if not protected(c)]
+        if not candidates:
+            candidates = list(box)
+        if self.policy.preference == WITHDRAWAL_PREFERENCE:
+            recoveries = [c for c in candidates if c.kind == RECOVERY]
+            pool = recoveries or candidates
+            return min(pool, key=lambda c: c.sequence)
+        return min(candidates, key=lambda c: c.sequence)
+
+    def credentials(self, order, segment=None):
+        box = self._credentials.get(order, ())
+        if segment is not None:
+            box = (c for c in box if c.segment == segment)
+        return tuple(sorted(box, key=lambda c: c.sequence))
+
+    def summary(self, order, segment):
+        raw = self._summaries.get((order, segment))
+        retained = self.credentials(order, segment)
+        if raw is None:
+            current = None
+            withdrawals = recoveries = evicted = 0
+        else:
+            current = raw
+            withdrawals, recoveries, evicted = raw.withdrawals, raw.recoveries, raw.evicted
+        segment_credentials = tuple(c for c in retained if c.segment == segment)
+        if current is None:
+            restored, reasons = False, ()
+        else:
+            restored, reasons = current.current_restored, current.current_reasons
+        return RetentionSummary(
+            order, segment, withdrawals, recoveries, evicted, len(segment_credentials),
+            tuple(c.kind for c in segment_credentials),
+            segment_credentials[0].sequence if segment_credentials else None,
+            segment_credentials[-1].sequence if segment_credentials else None,
+            restored, reasons)
