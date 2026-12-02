@@ -67,9 +67,12 @@ class Reconciliation:
     delivered: int
     returned: int
     outstanding: int
+    pending: bool = False
 
     @property
     def shortfall(self):
+        if self.pending:
+            return 0
         return max(0, self.required - self.delivered)
 
 
@@ -259,6 +262,65 @@ class Operations:
         return self._temporary.reserve(order, reservation, customer, source, amount)
 
     @synchronized
+    def receive_reconciliation(self, batch, crew, orders, reservations, slips):
+        """Accept a receiving reconciliation batch for completed orders."""
+        orders = tuple(orders)
+        for order in orders:
+            if self.order(order).status != 'completed':
+                raise ValueError(f"order {order} is not completed")
+        reservations = tuple(reservations)
+        known = {r.id: r for r in self._temporary.reservations()}
+        for reservation in reservations:
+            if reservation not in known:
+                raise ValueError(f"unknown reservation {reservation}")
+            if known[reservation].order not in orders:
+                raise ValueError("reservation belongs to another work order")
+        return self._temporary.receive(batch, crew, orders, reservations, slips)
+
+    @synchronized
+    def supplementary_evidence(self, batch, slip, candidates):
+        record = self._temporary.batch(batch)
+        for order in record.orders:
+            if self.order(order).status != 'completed':
+                raise ValueError(f"order {order} is not completed")
+        return self._temporary.narrow(batch, slip, candidates)
+
+    @synchronized
+    def reconciliation_batch(self, batch):
+        return self._temporary.batch(batch)
+
+    @synchronized
+    def reconciliation_slip(self, slip):
+        return self._temporary.slip(slip)
+
+    @synchronized
+    def signed_in(self, batch=None):
+        return self._temporary.signed(batch)
+
+    @synchronized
+    def sign_in(self, batch, slip, reservation, crew):
+        """Sign a return barrel into stock once its original work order is known."""
+        record = self._temporary.batch(batch)
+        for order in record.orders:
+            if self.order(order).status != 'completed':
+                raise ValueError(f"order {order} is not completed")
+        return self._temporary.sign_in(batch, slip, reservation, crew)
+
+    @synchronized
+    def assign_slip(self, batch, slip, reservation):
+        """Record supplementary evidence naming one reservation for a slip."""
+        record = self._temporary.batch(batch)
+        for order in record.orders:
+            if self.order(order).status != 'completed':
+                raise ValueError(f"order {order} is not completed")
+        return self._temporary.assign(batch, slip, reservation)
+
+    @synchronized
+    def lot(self, order, reservation):
+        self.order(order)
+        return self._temporary.lot(order, reservation)
+
+    @synchronized
     def confirm(self, reservation):
         return self._temporary.confirm(reservation)
 
@@ -306,17 +368,21 @@ class Operations:
                 reasons.append(f'work order status: {job.status}')
             for customer in sorted(needs.keys() | {r.customer for r in records}):
                 lots = [r for r in records if r.customer == customer]
-                row = Reconciliation(job.id, customer, needs.get(customer, 0),
-                                     sum(r.delivered for r in lots), sum(r.returned for r in lots),
-                                     sum(r.reserved - r.delivered - r.returned for r in lots))
+                delivered, returned, outstanding, pending = self._temporary.account(
+                    job.id, customer)
+                required = needs.get(customer, 0)
+                row = Reconciliation(job.id, customer, required, delivered, returned,
+                                     outstanding, pending)
                 water.append(row)
+                if pending:
+                    reasons.append(f'{customer}: reconciliation pending supplementary evidence')
                 if row.shortfall:
                     reasons.append(f'{customer}: delivery shortfall {row.shortfall}')
                 if row.outstanding:
                     reasons.append(f'{customer}: account for {row.outstanding} of backup water')
                 if terminal:
                     for r in lots:
-                        if r.reserved == r.delivered + r.returned:
+                        if self._temporary.can_settle(job.id, r.id):
                             self._temporary.settle(r.id)
             if reasons:
                 followups.append(Followup(job.id, job.affected, tuple(reasons)))

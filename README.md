@@ -19,3 +19,12 @@ python3 -B -m unittest
 - `reserve` 从许可备用水库存中扣留数量，`confirm` 将预留纳入隔离前的额度核对。`dispatch` 将已确认的预留交给指定班组，`deliver` 记录该班组的实交量，`return_water` 将未使用的量退回原库存。返工造成新增缺水时，累计需求需要相应的已确认预留。
 - `reopen_valve`、`reconnect_zone` 恢复隔离控制，`observe_valve` 登记外部阀位实测或失联。每段分别使用 `verify_valve`、`flush`、`report_lab` 登记证据。复水状态要求管段进水端可从水源连通、管段可通水且证据完整。`invalidate` 撤销单段证据。`rework` 使用工单内覆盖该段的隔离控制重新隔离，并撤销此次隔离直接涉及的管段证据。其他管段依据现有证据和实际连通重新判定。可通过 `acceptance` 和 `reviews` 查看逐段原因和历史记录。
 - `complete` 要求工单所有段已验收。`cancel` 用于还未生效的工单。`settle_event` 汇总每张工单每户的应交、实交、退水及待核对数量，并返回与工单和受影响用户关联的后续事项。未结水量可继续录入，再次结算会按当前记录更新结果。
+
+## 收班对账
+
+临时供水班组交回签收联和封好退水桶时，联单上的预留号可能已无法辨认。`receive_reconciliation(batch, crew, orders, reservations, slips)` 接收一批仅属于同一班组、尚未结算且工单已完工的预留。每张 `Slip(id, kind, amount, candidates, barrel)` 记录独立联单号、`delivery`/`return` 类型、正整数水量和辨认出的候选预留号；退水联单还须有独立的封桶标识。每张联单必须整张归到一个候选预留，同一预留的原记录实交、退水加上本批归属不得超过预留量。
+
+- 接收前会枚举整批的所有可成立归属。无解则整批拒收，原凭据、库存和结算结论不变；至少一种归属成立时才落账，已纳入的预留标记为对账中，旧的 `deliver`、`return_water` 入口会拒绝这些预留。
+- `supplementary_evidence(batch, slip, candidates)` 用补交凭证缩小候选范围，只允许收窄且不能令整批失去归属，也不能推翻已确定的退水入库。
+- `sign_in(batch, slip, reservation, crew)` 在退水桶的原水源和工作单确定后签收入库。本实现采用“等原工单确定”的入库策略：候选仍跨多笔预留时，`backup_available` 保持为零，新工单无法据此申请预留；补证使桶归到唯一预留后自动入库，再一次显式 `sign_in` 也不会重复增加库存。若改用“按确定水源立即签收”，桶会提前增加可用量，与这里的行为相反。
+- `assign_slip` 与 `supplementary_evidence` 同为补证入口。`settle_event` 只有在某户所有仍成立的归属都得到相同的实交、退水合计时才签出确定数字，否则该行 `pending=True`、缺交为零。预留只有在所有归属下都已交代完水量时才核销。没有补录联单的旧流程保持原样。
