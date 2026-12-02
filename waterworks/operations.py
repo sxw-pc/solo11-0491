@@ -1,5 +1,6 @@
 """Coordinate work orders, field acceptance, and event settlement."""
 
+from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from functools import wraps
 from threading import RLock
@@ -86,6 +87,158 @@ class Settlement:
     followups: tuple[Followup, ...]
 
 
+@dataclass(frozen=True)
+class EmergencyRepair:
+    """Optional emergency-isolation profile attached to a work order.
+
+    ``scenarios`` are complete mutually compatible valve-position groups
+    supported by the handoff record; a group stands or falls as a whole.
+    ``observable`` limits which valves the duty officer may spend a check on;
+    ``unreadable`` lists those checks that may return no reading. The approved
+    valves are the upper bound for closures in the field.
+    """
+    target: str
+    approved: frozenset[str]
+    observe_budget: int
+    close_budget: int
+    scenarios: tuple[frozenset[tuple[str, bool]], ...]
+    observable: frozenset[str] = frozenset()
+    unreadable: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class PlanNode:
+    """One read-only step of a contingent isolation plan."""
+    kind: str  # 'permit' | 'observe' | 'close' | 'blocked'
+    worlds: tuple[frozenset[tuple[str, bool]], ...]
+    observes_left: int
+    closes_left: int
+    summary: str
+    valve: str | None = None
+    branches: tuple['PlanBranch', ...] = ()
+    child: 'PlanNode | None' = None
+    blockers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PlanBranch:
+    reading: bool | None  # None is the "no reading" outcome
+    node: PlanNode
+
+
+@dataclass(frozen=True)
+class RepairPlan:
+    order: str
+    guaranteed: bool
+    root: PlanNode
+    worlds: tuple[frozenset[tuple[str, bool]], ...]
+    observes_left: int
+    closes_left: int
+    alternatives: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EntryPermit:
+    order: str
+    granted: bool
+    worlds: tuple[frozenset[tuple[str, bool]], ...]
+    reasons: tuple[str, ...] = ()
+    open_paths: tuple[tuple[str, ...], ...] = ()
+
+
+@dataclass(frozen=True)
+class RepairStatus:
+    order: str
+    target: str
+    approved: frozenset[str]
+    observes_left: int
+    closes_left: int
+    observed: tuple[tuple[str, bool | None], ...]
+    closed: tuple[str, ...]
+    worlds: tuple[frozenset[tuple[str, bool]], ...]
+    entry: EntryPermit | None
+
+
+def possible_worlds(valves, base_positions, scenarios, observed, closed):
+    """Enumerate current valve-position groups still compatible with the record.
+
+    Handoff scenarios describe the joint *initial* state and stand or fall as
+    wholes. Only field readings decide which initial groups survive: a
+    concrete reading eliminates groups incompatible with it, while an
+    unreadable observation (``None``) eliminates nothing. A field-confirmed
+    closure is a fact about the *current* position, not the initial state, so
+    it never retroactively filters an initial group; it forces that valve to
+    ``False`` in every current world. Untouched valves keep their surviving
+    group's initial position. Valves absent from every group fall back to the
+    current record, or stay open as independent unknowns.
+    """
+    base = {v: base_positions.get(v) for v in valves}
+    readings = {v: p for v, p in observed if p is not None}
+    unreadable = {v for v, p in observed if p is None}
+    worlds = set()
+
+    def product(valves_left, positions, options):
+        if not valves_left:
+            worlds.add(frozenset(positions.items()))
+            return
+        valve, tail = valves_left[0], valves_left[1:]
+        for position in options[valve]:
+            next_positions = dict(positions)
+            next_positions[valve] = position
+            product(tail, next_positions, options)
+
+    surviving = [group for group in scenarios
+                 if all(readings[valve] == position
+                        for valve, position in group if valve in readings)]
+    if not surviving:
+        surviving = [frozenset()]
+    unique_group = len(surviving) == 1
+    ordered = sorted(valves)
+    for group in surviving:
+        group_map = dict(group)
+        options = {}
+        for valve in ordered:
+            if valve in closed:
+                options[valve] = (False,)  # current confirmed closure
+            elif valve in readings:
+                options[valve] = (readings[valve],)  # current field reading
+            elif valve in unreadable and unique_group:
+                # A single initial group is left, yet this valve's current
+                # position cannot be confirmed: the handoff record describes
+                # the pre-work state, so the valve may have moved and both
+                # positions stay live. With several groups alive, a failed
+                # reading keeps each group's joint anchor instead of mixing
+                # positions across groups.
+                options[valve] = (True, False)
+            elif valve in unreadable:
+                options[valve] = (group_map[valve],) if valve in group_map else (True, False)
+            elif valve in group_map:
+                options[valve] = (group_map[valve],)  # untouched handoff anchor
+            elif base.get(valve) is not None:
+                options[valve] = (base[valve],)
+            else:
+                options[valve] = (True, False)  # independent live unknown
+        product(ordered, {}, options)
+    return tuple(sorted(worlds, key=lambda w: tuple(sorted(w))))
+
+
+class _EmergencyRun:
+    def __init__(self, profile):
+        self.profile = profile
+        self.observed = []
+        self.closed = []
+        self.observes_used = 0
+        self.closes_used = 0
+
+    @property
+    def observes_left(self):
+        return self.profile.observe_budget - self.observes_used
+
+    @property
+    def closes_left(self):
+        return self.profile.close_budget - self.closes_used
+
+
 class Operations:
     def __init__(self, network, state, stocks=()):
         self.network = network
@@ -94,6 +247,7 @@ class Operations:
         self._acceptances = {}
         self._reviews = []
         self._temporary = TemporarySupply(stocks, network.customers)
+        self._repairs = {}
         self._lock = RLock()
 
     @property
@@ -119,23 +273,64 @@ class Operations:
         return tuple(r for r in self._reviews if r.acceptance.order == order)
 
     @synchronized
-    def submit(self, order, *, valves=(), zones=(), segments=()):
+    def submit(self, order, *, valves=(), zones=(), segments=(), emergency=None):
         if not order or order in self._orders:
             raise ValueError("missing or duplicate order identifier")
-        valves, zones, segments = map(frozenset, (valves, zones, segments))
+        valves, zones = frozenset(valves), frozenset(zones)
         if valves - self.network.valves or zones - self.network.zones:
             raise ValueError("unknown isolation control")
+        segments = frozenset(segments)
         if segments - self.network.pipes.keys() or not (valves or zones):
             raise ValueError("unknown segment or missing isolation control")
+        profile = self._build_emergency(emergency, valves, zones) if emergency is not None else None
         controlled = frozenset(p.id for p in self.network.pipes.values()
                                if p.valve in valves or p.zone in zones)
         segments |= controlled
+        if profile is not None and profile.target not in segments:
+            segments |= {profile.target}
         downstream = self.network.reachable(
             (self.network.pipes[s].outlet for s in segments), self.network.pipes.values())
         affected = frozenset(c.id for c in self.network.customers.values() if c.node in downstream)
         record = WorkOrder(order, valves, zones, segments, affected)
         self._orders[order] = record
+        if profile is not None:
+            self._repairs[order] = _EmergencyRun(profile)
         return record
+
+    def _build_emergency(self, profile, valves, zones):
+        if zones:
+            raise ValueError("emergency isolation uses approved valves, not pressure zones")
+        target = profile.get('target')
+        if target not in self.network.pipes:
+            raise ValueError("emergency repair must name the segment to be dismantled")
+        approved = frozenset(profile.get('approved_valves', ()))
+        if not approved or not approved <= valves:
+            raise ValueError("approved emergency valves must be a non-empty subset of order valves")
+        scenarios, seen = [], set()
+        for group in profile.get('scenarios', ()):
+            if set(group) - self.network.valves or any(type(p) is not bool for p in group.values()):
+                raise ValueError("emergency scenarios may only assign known valve booleans")
+            normalized = frozenset(group.items())
+            if normalized in seen:
+                raise ValueError("duplicate emergency scenario group")
+            seen.add(normalized)
+            scenarios.append(normalized)
+        unreadable = frozenset(profile.get('unreadable', ()))
+        observable = frozenset(profile.get('observable_valves', ())) or unreadable
+        if unreadable - approved or observable - approved:
+            raise ValueError("emergency check valves must be within the approved range")
+        if unreadable - observable:
+            raise ValueError("an unreadable valve must also be observable")
+        return EmergencyRepair(target, approved, self._budget(profile, 'observe_budget'),
+                               self._budget(profile, 'close_budget'), tuple(scenarios),
+                               observable, unreadable)
+
+    @staticmethod
+    def _budget(profile, key):
+        value = profile.get(key, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"{key} must be a non-negative integer")
+        return value
 
     @synchronized
     def approve(self, order, approver):
@@ -154,6 +349,8 @@ class Operations:
     @synchronized
     def isolate(self, order, crew):
         record = self._require(order, 'assigned')
+        if order in self._repairs:
+            raise ValueError("emergency repair orders use close_valve, not full isolation")
         if crew != record.crew:
             raise ValueError("construction crew does not hold this order")
         self._check_conflicts(record)
@@ -167,6 +364,128 @@ class Operations:
         return record
 
     @synchronized
+    def repair_plan(self, order):
+        """Read-only contingent plan built from the current field record."""
+        record = self.order(order)
+        run = self._require_repair(order)
+        worlds = self._repair_worlds(run)
+        planner = _RepairPlanner(self, record, run, worlds)
+        root, guaranteed, alternatives = planner.solve()
+        return RepairPlan(order, guaranteed, root, worlds, run.observes_left,
+                          run.closes_left, tuple(alternatives))
+
+    @synchronized
+    def repair_status(self, order):
+        run = self._require_repair(order)
+        record = self.order(order)
+        worlds = self._repair_worlds(run)
+        entry = self._entry_permit(order, record, run, worlds) if record.status == 'active' else None
+        return RepairStatus(order, run.profile.target, run.profile.approved, run.observes_left,
+                            run.closes_left, tuple(run.observed), tuple(run.closed), worlds, entry)
+
+    @synchronized
+    def repair_observe(self, order, valve, actor):
+        """Spend one check budget: read a valve, or record that it cannot be read."""
+        record = self._require(order, 'approved', 'assigned', 'active')
+        run = self._repairs[order]
+        if valve not in run.profile.observable:
+            raise ValueError("valve is not checkable under this emergency plan")
+        if run.observes_left <= 0:
+            raise ValueError("no valve checks remain on this order")
+        run.observes_used += 1
+        reading = dict(self._state.valve_positions).get(valve)
+        if reading is None and valve not in run.profile.unreadable:
+            run.observes_used -= 1
+            raise ValueError("this valve is expected to give a reading")
+        self.observe_valve(valve, reading, actor)
+        return self.repair_status(order)
+
+    @synchronized
+    def close_valve(self, order, valve, actor, confirmed):
+        """Close one approved valve; the action only takes effect when confirmed."""
+        record = self._require(order, 'approved', 'assigned', 'active')
+        run = self._require_repair(order)
+        if type(confirmed) is not bool:
+            raise ValueError("closure confirmation must be a boolean")
+        if valve not in run.profile.approved:
+            raise ValueError("valve is outside the approved emergency range")
+        if run.closes_left <= 0:
+            raise ValueError("no closure operations remain on this order")
+        self._check_conflicts(record)
+        projected = self._projected_state(frozenset(run.closed) | {valve})
+        needs = self._check_temporary(record, projected)
+        if not confirmed:
+            raise ValueError("field closure was not confirmed; no isolation recorded")
+        run.closes_used += 1
+        run.closed.append(valve)
+        self._state = projected
+        if record.status != 'active':
+            record = self._save(record, status='active', crew=record.crew or actor,
+                                temporary_needs=tuple(sorted(needs.items())))
+            for segment in sorted(record.segments):
+                self._acceptances[order, segment] = Acceptance(order, segment)
+        else:
+            record = self._save(record, temporary_needs=tuple(sorted(needs.items())))
+        self._review(f'emergency valve closed: {valve}', actor)
+        return self.repair_status(order)
+
+    @synchronized
+    def repair_entry(self, order):
+        record = self._require(order, 'active')
+        run = self._require_repair(order)
+        return self._entry_permit(order, record, run, self._repair_worlds(run))
+
+    def _entry_permit(self, order, record, run, worlds):
+        inlet = self.network.pipes[run.profile.target].inlet
+        unsafe = [w for w in worlds if not self._world_safe(w, inlet)]
+        if not unsafe:
+            return EntryPermit(order, True, worlds)
+        paths = []
+        for world in unsafe:
+            paths.extend(self._open_paths(world, inlet))
+        unique = sorted(set(paths))
+        reasons = tuple(f'source may still reach inlet {inlet} via {"->".join(path)}'
+                        for path in unique) or (f'inlet {inlet} is not proven isolated',)
+        return EntryPermit(order, False, worlds, reasons, tuple(unique))
+
+    def _repair_worlds(self, run):
+        return possible_worlds(self.network.valves, dict(self._state.valve_positions),
+                               run.profile.scenarios, run.observed, frozenset(run.closed))
+
+    def _world_safe(self, world, inlet):
+        state = self.network.state(dict(world), self._state.cut_zones)
+        open_pipes = self.network.open_pipes(state)
+        reached = self.network.reachable((s.node for s in self.network.sources.values()), open_pipes)
+        return inlet not in reached
+
+    def _open_paths(self, world, inlet):
+        state = self.network.state(dict(world), self._state.cut_zones)
+        open_pipes = self.network.open_pipes(state)
+        outgoing = defaultdict(list)
+        for pipe in open_pipes:
+            outgoing[pipe.inlet].append((pipe.outlet, pipe.id))
+        starts = {s.node for s in self.network.sources.values()}
+        pending = deque((node, ()) for node in starts)
+        seen = set(starts)
+        paths = []
+        while pending:
+            node, path = pending.popleft()
+            if node == inlet:
+                paths.append(path)
+                continue
+            for neighbor, pipe_id in outgoing[node]:
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    pending.append((neighbor, path + (pipe_id,)))
+        return paths
+
+    def _require_repair(self, order):
+        try:
+            return self._repairs[order]
+        except KeyError:
+            raise ValueError("work order has no emergency repair profile")
+
+    @synchronized
     def observe_valve(self, valve, position, actor):
         """Record a field observation, including loss of valve telemetry (None)."""
         self._actor(actor)
@@ -178,6 +497,9 @@ class Operations:
         self._state = self.network.state(positions, self._state.cut_zones)
         if changed:
             self._clear_valve_verification(valve)
+        for run in self._repairs.values():
+            run.observed = [(v, p) for v, p in run.observed if v != valve]
+            run.observed.append((valve, position))
         self._review(f'valve observed: {valve}={position}', actor)
 
     @synchronized
@@ -331,13 +653,16 @@ class Operations:
             raise Conflict(conflicts)
 
     def _check_temporary(self, job, projected):
+        return self._temporary_gate(job, projected, job.status, dict(job.temporary_needs))
+
+    def _temporary_gate(self, job, projected, status, base_needs):
         current = self.supply()
-        needs = dict(job.temporary_needs)
+        needs = dict(base_needs)
         missing = {}
         for customer, supply in self.network.assess(projected).items():
             if not self.network.customers[customer].critical or supply.shortage <= current[customer].shortage:
                 continue
-            additional = supply.shortage if job.status == 'assigned' else (
+            additional = supply.shortage if status == 'assigned' else (
                 supply.shortage - current[customer].shortage
             )
             amount = needs.get(customer, 0) + additional
@@ -349,6 +674,20 @@ class Operations:
         if missing:
             raise UnconfirmedSupply(missing)
         return needs
+
+    def _gate_close(self, job, run, valve, simulated_observed, simulated_closed, status):
+        closed = simulated_closed | {valve}
+        projected = self._projected_state(closed)
+        needs = self._temporary_gate(job, projected, status,
+                                     dict(job.temporary_needs))
+        worlds = possible_worlds(self.network.valves, dict(self._state.valve_positions),
+                                 run.profile.scenarios, simulated_observed, closed)
+        return projected, needs, worlds
+
+    def _projected_state(self, closed):
+        positions = dict(self._state.valve_positions)
+        positions.update(dict.fromkeys(closed, False))
+        return self.network.state(positions, self._state.cut_zones)
 
     def _isolated_state(self, valves, zones):
         positions = dict(self._state.valve_positions)
@@ -432,3 +771,171 @@ class Operations:
             updated = replace(record, restored=not reasons, reasons=tuple(reasons) or ('accepted',))
             self._acceptances[key] = updated
             self._reviews.append(Review(action, actor, updated))
+
+
+class _RepairPlanner:
+    """Read-only AND-OR search over valve checks and confirmed closures.
+
+    A single reading may only eliminate worlds incompatible with it; the
+    "no reading" outcome keeps every prior world. A closure counts only when
+    field confirmation closes the valve. A permit requires the target inlet
+    to be unreachable from every source in every surviving world.
+    """
+
+    def __init__(self, ops, job, run, worlds):
+        self.ops = ops
+        self.job = job
+        self.run = run
+        self.inlet = ops.network.pipes[run.profile.target].inlet
+        self.memo = {}
+        self.root_worlds = worlds
+
+    def solve(self):
+        root = self._node(self.root_worlds, tuple(self.run.observed), frozenset(self.run.closed),
+                          self.run.observes_left, self.run.closes_left)
+        alternatives = ()
+        if root.kind == 'observe':
+            immediate = self._guaranteed_close(
+                self.root_worlds, tuple(self.run.observed), frozenset(self.run.closed),
+                self.run.closes_left)
+            if immediate:
+                alternatives = (f'close {immediate} now and enter without a valve check',)
+        return root, root.kind != 'blocked', alternatives
+
+    def _guaranteed_close(self, worlds, observed, closed, closes_left):
+        for valve in sorted(self.run.profile.approved):
+            if closes_left <= 0 or all(dict(w).get(valve) is False for w in worlds):
+                continue
+            after = self._after_close(worlds, valve)
+            if not self._safe(after):
+                continue
+            try:
+                self.ops._gate_close(self.job, self.run, valve, observed,
+                                     closed, self.job.status)
+            except UnconfirmedSupply:
+                continue
+            return valve
+        return None
+
+    def _node(self, worlds, observed, closed, observes_left, closes_left):
+        key = (worlds, observed, closed, observes_left, closes_left)
+        if key in self.memo:
+            return self.memo[key]
+        if self._safe(worlds):
+            node = PlanNode('permit', worlds, observes_left, closes_left,
+                            f'all sources are isolated from inlet {self.inlet}; entry permitted')
+            self.memo[key] = node
+            return node
+        observe_node = self._observe_node(worlds, observed, closed, observes_left, closes_left)
+        close_node = self._close_node(worlds, observed, closed, observes_left, closes_left)
+        if observe_node is not None:
+            node = observe_node
+        elif close_node is not None:
+            node = close_node
+        else:
+            node = PlanNode('blocked', worlds, observes_left, closes_left,
+                            'no guaranteed route to an entry permit remains',
+                            blockers=self._blockers(worlds, observed, closed,
+                                                    observes_left, closes_left))
+        self.memo[key] = node
+        return node
+
+    def _observe_node(self, worlds, observed, closed, observes_left, closes_left):
+        if observes_left <= 0:
+            return None
+        best = None
+        for valve in sorted(self.run.profile.observable):
+            outcomes = self._outcomes(worlds, valve)
+            if len(outcomes) == 1:
+                continue  # A check that cannot discriminate any world buys nothing.
+            next_observed = tuple((v, p) for v, p in observed if v != valve)
+            branches, guaranteed = [], True
+            for reading in sorted(outcomes, key=lambda r: (r is not False, r is None, r)):
+                child = self._node(outcomes[reading], next_observed + ((valve, reading),),
+                                   closed, observes_left - 1, closes_left)
+                branches.append(PlanBranch(reading, child))
+                if child.kind == 'blocked':
+                    guaranteed = False
+            if not guaranteed:
+                continue
+            node = PlanNode('observe', worlds, observes_left, closes_left,
+                            f'check valve {valve}', valve=valve, branches=tuple(branches))
+            if best is None:
+                best = node
+        return best
+
+    def _close_node(self, worlds, observed, closed, observes_left, closes_left):
+        if closes_left <= 0:
+            return None
+        best = None
+        for valve in sorted(self.run.profile.approved):
+            if all(dict(w).get(valve) is False for w in worlds):
+                continue  # Already confirmed/necessarily closed in every world.
+            after = self._after_close(worlds, valve)
+            try:
+                projected, _, _ = self.ops._gate_close(self.job, self.run, valve, observed,
+                                                        closed, self.job.status)
+            except UnconfirmedSupply as failure:
+                continue
+            child = self._node(after, observed, closed | {valve}, observes_left, closes_left - 1)
+            if child.kind == 'blocked':
+                continue
+            node = PlanNode('close', worlds, observes_left, closes_left,
+                            self._close_summary(valve, projected), valve=valve, child=child)
+            if best is None:
+                best = node
+        return best
+
+    def _blockers(self, worlds, observed, closed, observes_left, closes_left):
+        reasons = []
+        unread = sorted(v for v in self.run.profile.observable
+                        if any(dict(w).get(v) is None for w in worlds))
+        if observes_left <= 0 and unread:
+            reasons.append(f'valve checks exhausted; {", ".join(unread)} remain unconfirmed')
+        if closes_left <= 0:
+            reasons.append('no confirmed closures remain; an open path can still reach the inlet')
+        for valve in sorted(self.run.profile.approved):
+            if all(dict(w).get(valve) is False for w in worlds):
+                continue
+            try:
+                self.ops._gate_close(self.job, self.run, valve, observed,
+                                     closed, self.job.status)
+            except UnconfirmedSupply as failure:
+                reasons.append(f'{valve}: missing temporary supply {failure.missing}')
+        if not reasons:
+            reasons.append('each remaining closure leaves at least one world with a live inlet path')
+        return tuple(reasons)
+
+    def _outcomes(self, worlds, valve):
+        """Possible readings of one check, including a failed reading.
+
+        A concrete reading keeps only worlds compatible with it. A valve
+        declared ``unreadable`` also carries a no-reading branch that keeps
+        every prior world; other checkable valves are guaranteed to read.
+        """
+        outcomes = defaultdict(list)
+        for world in worlds:
+            position = dict(world).get(valve)
+            if position is not None:
+                outcomes[position].append(world)
+        if valve in self.run.profile.unreadable:
+            outcomes[None] = list(worlds)
+        return {reading: tuple(group) for reading, group in outcomes.items()}
+
+    @staticmethod
+    def _after_close(worlds, valve):
+        after = set()
+        for world in worlds:
+            positions = dict(world)
+            positions[valve] = False
+            after.add(frozenset(positions.items()))
+        return tuple(sorted(after, key=lambda w: tuple(sorted(w))))
+
+    def _safe(self, worlds):
+        return all(self.ops._world_safe(world, self.inlet) for world in worlds)
+
+    def _close_summary(self, valve, projected):
+        shortages = {c: s.shortage for c, s in self.ops.network.assess(projected).items()
+                     if self.ops.network.customers[c].critical and s.shortage}
+        impact = ', '.join(f'{c} short {amount}' for c, amount in sorted(shortages.items()))
+        return f'close valve {valve} (field confirmation required)' + (f'; {impact}' if impact else '')
